@@ -9,6 +9,7 @@ package team.unison.remote;
 
 import team.unison.perf.loader.FsLoaderOperationConf;
 import team.unison.perf.snapshot.FsSnapshotterOperationConf;
+import team.unison.perf.stats.HostResourceStatsDTO;
 import team.unison.perf.stats.StatisticsDTO;
 
 import java.io.IOException;
@@ -42,6 +43,22 @@ public interface Agent extends Remote {
   StatisticsDTO getRunningStatistics() throws IOException;
 
   void clearStatistics() throws IOException;
+
+  /**
+   * Returns resource utilization (CPU / steal / memory / network) accumulated on this agent host since the
+   * last {@link #clearResourceStatistics()}. Used by the client to decide whether the load generator was the
+   * bottleneck (i.e. whether the run is a valid measurement of the target cluster).
+   */
+  HostResourceStatsDTO getResourceStatistics() throws IOException;
+
+  void clearResourceStatistics() throws IOException;
+
+  /**
+   * Runs a short pre-run probe and returns the peak achievable network throughput (bytes/sec) on this host,
+   * used as the denominator for network-utilization gating. {@code totalSizeBytes} is the volume to push.
+   */
+  long calibrateNetworkBandwidth(Map<String, String> conf, String path, FsLoaderOperationConf opConf, long totalSizeBytes)
+          throws IOException;
 
   String jstack(String className) throws IOException;
 

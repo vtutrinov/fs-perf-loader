@@ -10,6 +10,7 @@ package team.unison.perf;
 import com.google.gson.Gson;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
+import team.unison.perf.stats.HostResourceStatsDTO;
 import team.unison.perf.stats.StatisticsDTO;
 
 import java.io.IOException;
@@ -185,6 +186,75 @@ public final class PerfLoaderUtils {
   private static double getPercentile(List<Long> arr, double percentile) {
     int index = (int) Math.ceil(percentile * (double) arr.size());
     return arr.get(index - 1);
+  }
+
+  /**
+   * Prints the per-loader-host resource utilization collected during the run and a validity verdict. Because the
+   * Ozone cluster is dedicated, a run reflects the cluster's real performance only when no loader agent was the
+   * bottleneck. When any host saturated CPU / network / memory or lost cycles to a noisy neighbor (steal time),
+   * the run is tagged as loader-limited and should be excluded when comparing results.
+   */
+  public static synchronized void printResourceStatistics(String header, Map<String, HostResourceStatsDTO> byHost) {
+    Properties props = getGlobalProperties();
+    double cpuMax = Double.parseDouble(props.getProperty("resource.metering.cpu.max.percent", "80"));
+    double stealMax = Double.parseDouble(props.getProperty("resource.metering.steal.max.percent", "5"));
+    double netMax = Double.parseDouble(props.getProperty("resource.metering.net.max.percent", "80"));
+    double memMax = Double.parseDouble(props.getProperty("resource.metering.mem.max.percent", "90"));
+
+    System.out.printf("%s%n", header);
+    System.out.printf("            --- Loader Host Resources ---%n");
+
+    List<String> suspectReasons = new ArrayList<>();
+    for (Map.Entry<String, HostResourceStatsDTO> entry : byHost.entrySet()) {
+      String host = entry.getKey();
+      HostResourceStatsDTO s = entry.getValue();
+      System.out.printf("Host: %s (samples: %d, window: %ds)%n", host, s.getSampleCount(), s.getWindowMillis() / 1000);
+      System.out.printf("  CPU busy   : avg %.1f%%  max %.1f%%%n", s.getCpuBusyAvgPct(), s.getCpuBusyMaxPct());
+      System.out.printf("  CPU steal  : avg %.1f%%  max %.1f%%  (noisy-neighbor signal)%n", s.getCpuStealAvgPct(),
+              s.getCpuStealMaxPct());
+      System.out.printf("  CPU iowait : avg %.1f%%  max %.1f%%%n", s.getCpuIowaitAvgPct(), s.getCpuIowaitMaxPct());
+      System.out.printf("  Load (1m)  : avg %.2f   max %.2f%n", s.getLoadAvg1Min(), s.getLoadMax());
+      System.out.printf("  Memory     : avg %.1f%%  max %.1f%%  swap max: %s%n", s.getMemUsedAvgPct(), s.getMemUsedMaxPct(),
+              byteCountToDisplaySize(s.getSwapUsedMaxBytes()));
+      System.out.printf("  Net rx     : avg %s  max %s%n", bytesPerSecondToSpeed(s.getNetRxBytesPerSecAvg()),
+              bytesPerSecondToSpeed(s.getNetRxBytesPerSecMax()));
+      System.out.printf("  Net tx     : avg %s  max %s%n", bytesPerSecondToSpeed(s.getNetTxBytesPerSecAvg()),
+              bytesPerSecondToSpeed(s.getNetTxBytesPerSecMax()));
+      double netUtil = s.netUtilizationMaxPct();
+      if (netUtil >= 0) {
+        System.out.printf("  Net peak   : %s of calibrated %s (%.1f%% utilization)%n",
+                bytesPerSecondToSpeed(s.getNetTotalBytesPerSecMax()), bytesPerSecondToSpeed(s.getNetCapacityBytesPerSec()),
+                netUtil);
+      } else {
+        System.out.printf("  Net peak   : %s (calibrated capacity unknown)%n",
+                bytesPerSecondToSpeed(s.getNetTotalBytesPerSecMax()));
+      }
+
+      if (s.getCpuBusyMaxPct() >= cpuMax) {
+        suspectReasons.add(String.format("%s: CPU busy %.1f%% >= %.1f%%", host, s.getCpuBusyMaxPct(), cpuMax));
+      }
+      if (s.getCpuStealMaxPct() >= stealMax) {
+        suspectReasons.add(String.format("%s: CPU steal %.1f%% >= %.1f%%", host, s.getCpuStealMaxPct(), stealMax));
+      }
+      if (netUtil >= netMax) {
+        suspectReasons.add(String.format("%s: network %.1f%% >= %.1f%%", host, netUtil, netMax));
+      }
+      if (s.getMemUsedMaxPct() >= memMax) {
+        suspectReasons.add(String.format("%s: memory %.1f%% >= %.1f%%", host, s.getMemUsedMaxPct(), memMax));
+      }
+      if (s.getSwapUsedMaxBytes() > 0) {
+        suspectReasons.add(String.format("%s: swap in use (%s)", host, byteCountToDisplaySize(s.getSwapUsedMaxBytes())));
+      }
+    }
+
+    if (suspectReasons.isEmpty()) {
+      System.out.printf("VERDICT: OK - loader had headroom on all hosts; result reflects the target cluster.%n");
+    } else {
+      System.out.printf("VERDICT: !!! RESULT SUSPECT - loader-limited; exclude from comparisons !!!%n");
+      for (String reason : suspectReasons) {
+        System.out.printf("  - %s%n", reason);
+      }
+    }
   }
 
   public static List<String> initSubdirs(List<String> paths, int subdirsWidth, int subdirsDepth, String subdirsFormat) {

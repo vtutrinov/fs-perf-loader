@@ -35,6 +35,26 @@ ssh.key=/home/user/.ssh/private_key
 #optional : process name displayed in prometheus (default: 'perfloader'
 #prometheus.process=myprocessname
 
+#optional: resource metering of the loader agent hosts (default: disabled).
+#use this when the loader VMs share CPU/memory/network with other tenants (a shared lab). The agents sample
+#/proc on each host during the run and the client prints per-host CPU/steal/memory/network usage plus a verdict.
+#a run only measures the real (dedicated) cluster performance when no loader agent was the bottleneck - runs that
+#saturated the loader's CPU/network/memory (or lost cycles to a noisy neighbor - 'steal') are tagged SUSPECT.
+#resource.metering.enabled=true
+#optional: sampling interval in millis (default: 1000)
+#resource.metering.interval.ms=1000
+#optional: thresholds above which a run is tagged loader-limited (SUSPECT)
+#resource.metering.cpu.max.percent=80
+#resource.metering.steal.max.percent=5
+#resource.metering.net.max.percent=80
+#resource.metering.mem.max.percent=90
+#optional: pre-run network calibration probe - bursts large writes to a temp '.calibration' path just before
+#each run to measure the achievable network ceiling (the denominator for network utilization %). default: enabled
+#when metering is on. /sys/class/net speed is unreliable on cloud VMs, so calibration is the trustworthy denominator.
+#resource.metering.calibration.enabled=true
+#optional: total volume pushed during calibration (default: 1G)
+#resource.metering.calibration.size=1G
+
 #optional: configurations. contains S3 connection properties for S3 or additional HDFS client properties for HDFS
 #conf.MYS3.s3.key=accessKeyId
 #conf.MYS3.s3.secret=secretAccessKey

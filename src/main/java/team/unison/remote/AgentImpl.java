@@ -14,10 +14,13 @@ import team.unison.perf.PrometheusUtils;
 import team.unison.perf.cleaner.FsCleanerRemote;
 import team.unison.perf.filetransfer.FileTransferRemote;
 import team.unison.perf.jstack.JstackSaverRemote;
+import team.unison.perf.loader.CalibrationRemote;
 import team.unison.perf.loader.FsLoaderBatchRemote;
 import team.unison.perf.loader.FsLoaderOperationConf;
+import team.unison.perf.resource.HostResourceMonitor;
 import team.unison.perf.snapshot.FsSnapshotterBatchRemote;
 import team.unison.perf.snapshot.FsSnapshotterOperationConf;
+import team.unison.perf.stats.HostResourceStatsDTO;
 import team.unison.perf.stats.StatisticsDTO;
 
 import java.io.IOException;
@@ -123,6 +126,11 @@ class AgentImpl implements Agent, Unreferenced {
     }
     // init prometheus
     PrometheusUtils.init(properties);
+    // init host resource metering (opt-in)
+    if (Boolean.parseBoolean(properties.getProperty("resource.metering.enabled", "false"))) {
+      long intervalMs = Long.parseLong(properties.getProperty("resource.metering.interval.ms", "1000"));
+      HostResourceMonitor.getInstance().start(intervalMs);
+    }
   }
 
   @Override
@@ -145,6 +153,22 @@ class AgentImpl implements Agent, Unreferenced {
   public void clearStatistics() throws IOException {
     PrometheusUtils.clearStatistics(false);
     FsLoaderBatchRemote.clearRunningStatistics();
+  }
+
+  @Override
+  public HostResourceStatsDTO getResourceStatistics() {
+    return HostResourceMonitor.getInstance().snapshot();
+  }
+
+  @Override
+  public void clearResourceStatistics() {
+    HostResourceMonitor.getInstance().clear();
+  }
+
+  @Override
+  public long calibrateNetworkBandwidth(Map<String, String> conf, String path, FsLoaderOperationConf opConf,
+                                        long totalSizeBytes) {
+    return CalibrationRemote.calibrateNetworkBandwidth(conf, path, opConf, totalSizeBytes);
   }
 
   @Override

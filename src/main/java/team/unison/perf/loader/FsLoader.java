@@ -10,6 +10,7 @@ package team.unison.perf.loader;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import team.unison.perf.PerfLoaderUtils;
+import team.unison.perf.stats.HostResourceStatsDTO;
 import team.unison.perf.stats.StatisticsDTO;
 import team.unison.remote.GenericWorker;
 import team.unison.remote.GenericWorkerBuilder;
@@ -28,6 +29,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -73,6 +75,10 @@ public final class FsLoader implements Runnable {
   private final Type type;
   private final Duration statusInterval;
   private final AtomicInteger completedBatches = new AtomicInteger(0);
+
+  // resource metering (opt-in via resource.metering.* global properties): per-host utilization for the last load
+  private final Map<String, HostResourceStatsDTO> resourceStatsByHost = new ConcurrentHashMap<>();
+  private final Map<String, Long> calibratedCapacityByHost = new ConcurrentHashMap<>();
 
   FsLoader(String name, Map<String, String> conf, Collection<GenericWorkerBuilder> genericWorkerBuilders,
            int threads, List<String> paths, List<Map<String, String>> workload,
@@ -236,6 +242,15 @@ public final class FsLoader implements Runnable {
     loadResults.clear();
     completedBatches.set(0);
 
+    // calibrate before the run (so its traffic is excluded), then start a clean resource-metering window
+    boolean metering = meteringEnabled();
+    if (metering) {
+      if (calibrationEnabled()) {
+        calibrateNetwork(genericWorkers);
+      }
+      forEachAgent(genericWorkers, "clear resource statistics", agent -> agent.clearResourceStatistics());
+    }
+
     try {
       try {
         if (workload.get(0).containsKey("operationType")) { // mixed workload
@@ -290,8 +305,72 @@ public final class FsLoader implements Runnable {
         throw new RuntimeException(e);
       }
     } finally {
+      if (metering) {
+        collectResourceStats(genericWorkers);
+      }
       executorService.shutdownNow();
     }
+  }
+
+  private boolean meteringEnabled() {
+    return Boolean.parseBoolean(PerfLoaderUtils.getGlobalProperties().getProperty("resource.metering.enabled", "false"));
+  }
+
+  private boolean calibrationEnabled() {
+    return Boolean.parseBoolean(PerfLoaderUtils.getGlobalProperties().getProperty("resource.metering.calibration.enabled", "true"));
+  }
+
+  private void calibrateNetwork(List<GenericWorker> genericWorkers) {
+    if (paths.isEmpty()) {
+      return;
+    }
+    String calPath = paths.get(0);
+    long size = PerfLoaderUtils.toSize(PerfLoaderUtils.getGlobalProperties().getProperty("resource.metering.calibration.size", "1G"));
+    char fillChar = (char) ("random".equalsIgnoreCase(fill) ? -1 : Long.parseLong(fill));
+    FsLoaderOperationConf opConf = new FsLoaderOperationConf(threads, useTmpFile, 0, fillChar);
+    genericWorkers.parallelStream().forEach(gw -> {
+      try {
+        long cap = gw.getAgent().calibrateNetworkBandwidth(conf, calPath, opConf, size);
+        if (cap > 0) {
+          calibratedCapacityByHost.put(gw.getHost(), cap);
+        }
+        log.info("Calibrated network capacity at host {}: {} bytes/sec", gw.getHost(), cap);
+      } catch (Exception e) {
+        log.warn("Network calibration failed at host {}", gw.getHost(), e);
+      }
+    });
+  }
+
+  private void collectResourceStats(List<GenericWorker> genericWorkers) {
+    genericWorkers.parallelStream().forEach(gw -> {
+      try {
+        HostResourceStatsDTO dto = gw.getAgent().getResourceStatistics();
+        if (dto != null && dto.isAvailable()) {
+          Long cap = calibratedCapacityByHost.get(gw.getHost());
+          if (cap != null) {
+            dto.setNetCapacityBytesPerSec(cap);
+          }
+          resourceStatsByHost.put(gw.getHost(), dto);
+        }
+      } catch (Exception e) {
+        log.warn("Error getting resource statistics from agent at host {}", gw.getHost());
+      }
+    });
+  }
+
+  private void forEachAgent(List<GenericWorker> genericWorkers, String action, AgentAction agentAction) {
+    genericWorkers.parallelStream().forEach(gw -> {
+      try {
+        agentAction.apply(gw.getAgent());
+      } catch (Exception e) {
+        log.warn("Error during '{}' on agent at host {}", action, gw.getHost());
+      }
+    });
+  }
+
+  @FunctionalInterface
+  private interface AgentAction {
+    void apply(team.unison.remote.Agent agent) throws IOException;
   }
 
   private StatisticsDTO runMixedWorkload(List<GenericWorker> workersCopy, Map<String, Long> batch) {
@@ -404,6 +483,10 @@ public final class FsLoader implements Runnable {
 
       PerfLoaderUtils.printStatistics(header, op, conf == null ? null : conf.get("s3.uri"),
               threads * genericWorkerBuilders.size(), averageObjectSize, globalResults, duration);
+    }
+
+    if (!resourceStatsByHost.isEmpty()) {
+      PerfLoaderUtils.printResourceStatistics(header, new TreeMap<>(resourceStatsByHost));
     }
   }
 
